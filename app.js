@@ -1965,7 +1965,13 @@ if (image) {
     return "speechSynthesis" in window && typeof window.SpeechSynthesisUtterance !== "undefined";
   }
 
+  function setAvatarSpeaking(on) {
+    var avatar = document.getElementById("izzyAvatar");
+    if (avatar) avatar.classList.toggle("speaking", Boolean(on));
+  }
+
   function cancelSpeech() {
+    setAvatarSpeaking(false);
     if (speechSupported()) {
       try { window.speechSynthesis.cancel(); } catch (e) { /* ignoré */ }
     }
@@ -1999,9 +2005,26 @@ if (image) {
     try {
       window.speechSynthesis.cancel();
       var lang = guessLang(t);
-      chunkText(t, 180).forEach(function (chunk) {
+      var chunks = chunkText(t, 180);
+      var remaining = chunks.length;
+      setAvatarSpeaking(false);
+      chunks.forEach(function (chunk) {
         var u = new window.SpeechSynthesisUtterance(chunk);
         u.lang = lang;
+        u.rate = 0.96;
+        u.pitch = 1.0;
+        u.onstart = function () { setAvatarSpeaking(true); };
+        // L'animation de bouche suit la durée réelle de la voix. Les événements
+        // boundary ne sont pas fournis par tous les navigateurs mobiles.
+        u.onboundary = function () { setAvatarSpeaking(true); };
+        u.onend = function () {
+          remaining -= 1;
+          if (remaining <= 0) setAvatarSpeaking(false);
+        };
+        u.onerror = function () {
+          remaining -= 1;
+          if (remaining <= 0) setAvatarSpeaking(false);
+        };
         window.speechSynthesis.speak(u);
       });
       return true;
