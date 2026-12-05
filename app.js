@@ -95,6 +95,10 @@
     recognition: null,
     listening: false,
     micLabel: "",
+    voiceMode: false,
+    voiceMuted: false,
+    voiceRecognitionRestart: false,
+    voiceSelectedName: "",
 
     toastTimer: null
   };
@@ -1637,9 +1641,13 @@ async function requestGeneratedImage(prompt, signal) {
       return;
     }
 
-    showPanel("chat", true);
-    cancelSpeech();
-    stopListening();
+    if (!state.voiceMode) {
+      showPanel("chat", true);
+      cancelSpeech();
+      stopListening();
+    } else {
+      stopVoiceRecognition();
+    }
 
     var chat = ensureChat();
     var history = historyFor(chat, chat.messages.length);
@@ -1705,7 +1713,16 @@ if (image) {
       state.pendingError = null;
       if (!state.temp) saveChats();
       renderAll();
-      if (state.prefs.speakReplies) speakText(reply);
+      if (state.voiceMode) {
+        speakText(reply, function () {
+          if (state.voiceMode && !state.voiceMuted) {
+            state.voiceRecognitionRestart = true;
+            startVoiceRecognition();
+          }
+        });
+      } else if (state.prefs.speakReplies) {
+        speakText(reply);
+      }
     } catch (err) {
       if (!state.user || state.user.id !== ownerId) return;
       if (err && err.kind === "UserAbort") {
@@ -1727,6 +1744,10 @@ if (image) {
         if (err && err.kind === "Network") setStatus("● Serveur indisponible", "bad");
       }
       renderAll();
+      if (state.voiceMode && !state.voiceMuted) {
+        state.voiceRecognitionRestart = true;
+        startVoiceRecognition();
+      }
     } finally {
       clearTimeout(slowTimer);
       state.sending = false;
@@ -1965,13 +1986,7 @@ if (image) {
     return "speechSynthesis" in window && typeof window.SpeechSynthesisUtterance !== "undefined";
   }
 
-  function setAvatarSpeaking(on) {
-    var avatar = document.getElementById("izzyAvatar");
-    if (avatar) avatar.classList.toggle("speaking", Boolean(on));
-  }
-
   function cancelSpeech() {
-    setAvatarSpeaking(false);
     if (speechSupported()) {
       try { window.speechSynthesis.cancel(); } catch (e) { /* ignoré */ }
     }
@@ -1996,42 +2011,204 @@ if (image) {
     return chunks;
   }
 
-  // Retourne false si la lecture n'a pas pu démarrer.
-  function speakText(raw) {
-    if (!speechSupported()) return false;
+  // Lecture vocale. Le callback est appelé à la fin de la dernière phrase.
+  function speakText(raw, onDone) {
+    if (!speechSupported()) {
+      if (typeof onDone === "function") onDone();
+      return false;
+    }
     var t = String(raw || "").split(/\n\s*\n?\s*Sources consult[ée]es\s*:/i)[0];
     t = t.replace(/https?:\/\/\S+/g, "").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim();
-    if (!t) return false;
+    if (!t) {
+      if (typeof onDone === "function") onDone();
+      return false;
+    }
     try {
       window.speechSynthesis.cancel();
       var lang = guessLang(t);
       var chunks = chunkText(t, 180);
-      var remaining = chunks.length;
-      setAvatarSpeaking(false);
-      chunks.forEach(function (chunk) {
+      chunks.forEach(function (chunk, index) {
         var u = new window.SpeechSynthesisUtterance(chunk);
         u.lang = lang;
-        u.rate = 0.96;
-        u.pitch = 1.0;
-        u.onstart = function () { setAvatarSpeaking(true); };
-        // L'animation de bouche suit la durée réelle de la voix. Les événements
-        // boundary ne sont pas fournis par tous les navigateurs mobiles.
-        u.onboundary = function () { setAvatarSpeaking(true); };
-        u.onend = function () {
-          remaining -= 1;
-          if (remaining <= 0) setAvatarSpeaking(false);
-        };
-        u.onerror = function () {
-          remaining -= 1;
-          if (remaining <= 0) setAvatarSpeaking(false);
-        };
+        if (state.voiceSelectedName && window.speechSynthesis.getVoices) {
+          var selected = window.speechSynthesis.getVoices().find(function (v) {
+            return v.name === state.voiceSelectedName;
+          });
+          if (selected) { u.voice = selected; u.lang = selected.lang || lang; }
+        }
+        if (state.voiceMode) {
+          u.onstart = function () { setVoiceVisual("speaking", "IZZY parle…"); };
+          u.onend = function () {
+            if (index === chunks.length - 1 && typeof onDone === "function") onDone();
+          };
+          u.onerror = function () {
+            if (index === chunks.length - 1 && typeof onDone === "function") onDone();
+          };
+        }
         window.speechSynthesis.speak(u);
       });
       return true;
     } catch (e) {
       console.warn("[IZZY] Synthèse vocale :", e && e.message);
+      if (typeof onDone === "function") onDone();
       return false;
     }
+  }
+
+  function setVoiceVisual(mode, message) {
+    if (els.voiceOrb) {
+      els.voiceOrb.classList.toggle("listening", mode === "listening");
+      els.voiceOrb.classList.toggle("speaking", mode === "speaking");
+    }
+    if (els.voiceStatus && message) els.voiceStatus.textContent = message;
+  }
+
+  function populateVoiceChoices() {
+    if (!els.voiceSelect || !speechSupported()) return;
+    var voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+    var previous = state.voiceSelectedName || els.voiceSelect.value;
+    while (els.voiceSelect.options.length > 1) els.voiceSelect.remove(1);
+    voices.forEach(function (voice) {
+      var option = document.createElement("option");
+      option.value = voice.name;
+      option.textContent = voice.name + " — " + voice.lang;
+      els.voiceSelect.appendChild(option);
+    });
+    if (previous) els.voiceSelect.value = previous;
+  }
+
+  function openVoiceMode() {
+    if (!state.user) { showAuthScreen(); return; }
+    if (!els.voiceScreen) return;
+    stopListening();
+    cancelSpeech();
+    state.voiceMode = true;
+    state.voiceMuted = false;
+    els.voiceScreen.classList.add("open");
+    els.voiceScreen.setAttribute("aria-hidden", "false");
+    if (els.voiceSetup) els.voiceSetup.style.display = "flex";
+    if (els.voiceLive) els.voiceLive.classList.remove("active");
+    populateVoiceChoices();
+    if (window.speechSynthesis) window.speechSynthesis.onvoiceschanged = populateVoiceChoices;
+  }
+
+  function closeVoiceMode() {
+    state.voiceMode = false;
+    state.voiceRecognitionRestart = false;
+    state.voiceMuted = true;
+    stopVoiceRecognition();
+    cancelSpeech();
+    if (els.voiceScreen) {
+      els.voiceScreen.classList.remove("open");
+      els.voiceScreen.setAttribute("aria-hidden", "true");
+    }
+    if (els.voiceSetup) els.voiceSetup.style.display = "flex";
+    if (els.voiceLive) els.voiceLive.classList.remove("active");
+    showPanel("chat", true);
+  }
+
+  function startVoiceConversation() {
+    if (!speechSupported()) { toast("La lecture vocale n'est pas disponible dans ce navigateur."); return; }
+    if (!speechRecognitionCtor()) {
+      toast("La reconnaissance vocale n'est pas prise en charge ici. Essaie Safari récent ou Chrome.");
+      return;
+    }
+    state.voiceSelectedName = els.voiceSelect ? els.voiceSelect.value : "";
+    if (els.voiceSetup) els.voiceSetup.style.display = "none";
+    if (els.voiceLive) els.voiceLive.classList.add("active");
+    state.voiceMuted = false;
+    state.voiceMode = true;
+    state.voiceRecognitionRestart = true;
+    if (els.voiceMuteBtn) {
+      els.voiceMuteBtn.textContent = "🎙";
+      els.voiceMuteBtn.setAttribute("aria-label", "Couper le micro");
+    }
+    startVoiceRecognition();
+  }
+
+  function stopVoiceRecognition() {
+    state.voiceRecognitionRestart = false;
+    if (state.recognition) {
+      var old = state.recognition;
+      state.recognition = null;
+      try { old.onend = null; old.stop(); } catch (e) { /* déjà arrêté */ }
+    }
+    state.listening = false;
+  }
+
+  function startVoiceRecognition() {
+    if (!state.voiceMode || state.voiceMuted || !state.voiceRecognitionRestart || state.sending) return;
+    var SR = speechRecognitionCtor();
+    if (!SR) return;
+    var rec;
+    try { rec = new SR(); } catch (e) {
+      setVoiceVisual("idle", "Micro indisponible");
+      return;
+    }
+    rec.lang = navigator.language || "fr-FR";
+    rec.continuous = false;
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.onstart = function () {
+      state.recognition = rec;
+      state.listening = true;
+      setVoiceVisual("listening", "Je t'écoute…");
+    };
+    rec.onresult = function (event) {
+      var transcript = "";
+      for (var i = event.resultIndex || 0; i < event.results.length; i++) {
+        if (event.results[i].isFinal) transcript += event.results[i][0].transcript;
+      }
+      transcript = transcript.trim();
+      if (!transcript || !state.voiceMode) return;
+      setVoiceVisual("idle", "IZZY réfléchit…");
+      state.voiceRecognitionRestart = true;
+      submitMessage(transcript);
+    };
+    rec.onerror = function (event) {
+      if (event && event.error === "not-allowed") {
+        state.voiceMuted = true;
+        setVoiceVisual("idle", "Autorise le microphone dans Safari.");
+        toast("Autorise l'accès au microphone pour parler à IZZY.");
+      }
+    };
+    rec.onend = function () {
+      if (state.recognition === rec) state.recognition = null;
+      state.listening = false;
+      if (state.voiceMode && !state.voiceMuted && state.voiceRecognitionRestart && !state.sending) {
+        window.setTimeout(startVoiceRecognition, 350);
+      }
+    };
+    try { rec.start(); }
+    catch (e) { if (state.voiceMode) setVoiceVisual("idle", "Appuie sur le micro pour réessayer"); }
+  }
+
+  function toggleVoiceMute() {
+    if (!state.voiceMode) return;
+    state.voiceMuted = !state.voiceMuted;
+    if (state.voiceMuted) {
+      stopVoiceRecognition();
+      if (els.voiceMuteBtn) {
+        els.voiceMuteBtn.textContent = "🔇";
+        els.voiceMuteBtn.setAttribute("aria-label", "Réactiver le micro");
+      }
+      setVoiceVisual("idle", "Micro coupé");
+    } else {
+      state.voiceRecognitionRestart = true;
+      if (els.voiceMuteBtn) {
+        els.voiceMuteBtn.textContent = "🎙";
+        els.voiceMuteBtn.setAttribute("aria-label", "Couper le micro");
+      }
+      startVoiceRecognition();
+    }
+  }
+
+  function sendVoiceText() {
+    if (!els.voiceTextInput) return;
+    var value = els.voiceTextInput.value.trim();
+    if (!value) return;
+    els.voiceTextInput.value = "";
+    submitMessage(value);
   }
 
   function updateVoiceButton() {
@@ -2241,6 +2418,9 @@ if (image) {
       "currentTitle", "clearChatBtn", "status",
       "chatPanel", "tempBanner", "tempExitBtn", "welcome", "messages", "typing",
       "attachPreview", "attachImage", "removeImageBtn", "messageInput", "sendBtn",
+      "voiceModeBtn", "voiceScreen", "voiceMenuBtn", "voiceSettingsBtn", "voiceSetup",
+      "voiceSelect", "voiceStartBtn", "voiceLive", "voiceOrb", "voiceStatus",
+      "voiceMuteBtn", "voiceEndBtn", "voiceTextInput", "voiceTextSend",
       "cameraBtn", "galleryBtn", "micBtn", "webBtn", "voiceBtn", "stopBtn", "cameraInput", "galleryInput",
       "projectInput", "addProjectBtn", "projectsList", "taskInput", "addTaskBtn", "tasksList",
       "tone", "energy", "energyValue", "nickname", "speakReplies", "savePersonality",
@@ -2329,6 +2509,22 @@ if (image) {
     on(els.removeImageBtn, "click", clearImage);
 
     on(els.micBtn, "click", toggleMic);
+    on(els.voiceModeBtn, "click", openVoiceMode);
+    on(els.voiceMenuBtn, "click", closeVoiceMode);
+    on(els.voiceEndBtn, "click", closeVoiceMode);
+    on(els.voiceStartBtn, "click", startVoiceConversation);
+    on(els.voiceMuteBtn, "click", toggleVoiceMute);
+    on(els.voiceTextSend, "click", sendVoiceText);
+    on(els.voiceTextInput, "keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); sendVoiceText(); }
+    });
+    on(els.voiceSelect, "change", function () { state.voiceSelectedName = els.voiceSelect.value; });
+    on(els.voiceSettingsBtn, "click", function () {
+      if (els.voiceSetup) els.voiceSetup.style.display = "flex";
+      if (els.voiceLive) els.voiceLive.classList.remove("active");
+      stopVoiceRecognition();
+      cancelSpeech();
+    });
     on(els.voiceBtn, "click", function () { setSpeakReplies(!state.prefs.speakReplies); });
     on(els.stopBtn, "click", stopAll);
   }
@@ -2367,6 +2563,10 @@ if (image) {
     window.addEventListener("pagehide", function () {
       if (state.temp && state.tempChat) endServerConversation(state.tempChat.id);
       cancelSpeech();
+      if (state.voiceMode) closeVoiceMode();
+    });
+    window.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && state.voiceMode) closeVoiceMode();
     });
     window.addEventListener("unhandledrejection", function (ev) {
       console.error("[IZZY] Promesse rejetée non gérée :", ev && ev.reason);
